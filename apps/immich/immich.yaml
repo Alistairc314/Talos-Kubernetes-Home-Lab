@@ -16,8 +16,8 @@
 # REV 2 PLAN (needs a maintenance window and a test):
 #   - library hostPath becomes a PV/PVC pair with type: Directory, then namespace -> baseline
 #     (baseline forbids hostPath volumes but allows PVCs)
-#   - pin valkey by digest; test non-root and dropped capabilities on the server and ML pods
-#   - set the immich-postgres PV reclaim policy to Retain (see note at the Postgres volume)
+#   - valkey pinned by digest (done); test non-root and dropped capabilities on the server and ML pods
+#   - immich-postgres PV reclaim policy is Retain (confirmed 29 Nov, done)
 ---
 apiVersion: v1
 kind: Namespace
@@ -78,7 +78,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: postgres
-          image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+          image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
           ports:
             - name: postgres
               containerPort: 5432
