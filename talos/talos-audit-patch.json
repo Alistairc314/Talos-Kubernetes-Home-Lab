@@ -1,0 +1,41 @@
+[
+  {
+    "op": "add",
+    "path": "/machine/files",
+    "value": [
+      {
+        "op": "create",
+        "path": "/var/lib/kube-apiserver-audit-policy.yaml",
+        "permissions": 420,
+        "content": "apiVersion: audit.k8s.io/v1\nkind: Policy\nrules:\n  - level: RequestResponse\n    resources:\n      - group: \"\"\n        resources: [\"secrets\", \"configmaps\"]\n  - level: RequestResponse\n    resources:\n      - group: \"\"\n        resources: [\"pods/exec\", \"pods/attach\", \"pods/portforward\"]\n  - level: RequestResponse\n    verbs: [\"create\", \"update\", \"patch\", \"delete\"]\n    resources:\n      - group: \"rbac.authorization.k8s.io\"\n        resources: [\"roles\", \"rolebindings\", \"clusterroles\", \"clusterrolebindings\"]\n      - group: \"\"\n        resources: [\"serviceaccounts\"]\n  - level: Metadata\n    verbs: [\"create\", \"update\", \"patch\", \"delete\"]\n    resources:\n      - group: \"apps\"\n        resources: [\"deployments\", \"daemonsets\", \"statefulsets\"]\n  - level: Metadata\n    omitStages:\n      - \"RequestReceived\"\n"
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/cluster/apiServer/extraArgs",
+    "value": {
+      "audit-log-path": "/var/log/kube-apiserver-audit.log",
+      "audit-policy-file": "/var/lib/kube-apiserver-audit-policy.yaml",
+      "audit-log-maxage": "30",
+      "audit-log-maxbackup": "10",
+      "audit-log-maxsize": "100"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/cluster/apiServer/extraVolumes",
+    "value": [
+      {
+        "hostPath": "/var/lib/kube-apiserver-audit-policy.yaml",
+        "mountPath": "/var/lib/kube-apiserver-audit-policy.yaml",
+        "readonly": true
+      },
+      {
+        "hostPath": "/var/log",
+        "mountPath": "/var/log",
+        "readonly": false
+      }
+    ]
+  }
+]

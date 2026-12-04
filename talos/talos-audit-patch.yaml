@@ -1,0 +1,52 @@
+machine:
+  files:
+    - op: create
+      path: /var/lib/kube-apiserver-audit-policy.yaml
+      permissions: 0o644
+      content: |
+        apiVersion: audit.k8s.io/v1
+        kind: Policy
+        rules:
+          - level: RequestResponse
+            resources:
+              - group: ""
+                resources: ["secrets", "configmaps"]
+
+          - level: RequestResponse
+            resources:
+              - group: ""
+                resources: ["pods/exec", "pods/attach", "pods/portforward"]
+
+          - level: RequestResponse
+            verbs: ["create", "update", "patch", "delete"]
+            resources:
+              - group: "rbac.authorization.k8s.io"
+                resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+              - group: ""
+                resources: ["serviceaccounts"]
+
+          - level: Metadata
+            verbs: ["create", "update", "patch", "delete"]
+            resources:
+              - group: "apps"
+                resources: ["deployments", "daemonsets", "statefulsets"]
+
+          - level: Metadata
+            omitStages:
+              - "RequestReceived"
+
+cluster:
+  apiServer:
+    extraArgs:
+      audit-log-path: /var/log/kube-apiserver-audit.log
+      audit-policy-file: /var/lib/kube-apiserver-audit-policy.yaml
+      audit-log-maxage: "30"
+      audit-log-maxbackup: "10"
+      audit-log-maxsize: "100"
+    extraVolumes:
+      - hostPath: /var/lib/kube-apiserver-audit-policy.yaml
+        mountPath: /var/lib/kube-apiserver-audit-policy.yaml
+        readonly: true
+      - hostPath: /var/log
+        mountPath: /var/log
+        readonly: false

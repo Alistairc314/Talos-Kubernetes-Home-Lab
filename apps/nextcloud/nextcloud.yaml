@@ -1,0 +1,532 @@
+# file:     nextcloud.yaml
+# app:      Nextcloud (namespace: nextcloud, LoadBalancer 192.168.1.204, Tailscale Ingress)
+# purpose:  Namespace, volumes, Postgres, Redis, Nextcloud + cron, Services and Ingress in one file
+# rev:      3
+# updated:  2026-11-28
+# secrets:  postgres-secret, nextcloud-admin-secret, ghcr-secret (none in repo)
+# apply:    kubectl diff -f nextcloud.yaml   then   kubectl apply -f nextcloud.yaml
+# order:    Namespace, volumes, ConfigMap, Postgres, Redis, Nextcloud, Services/Ingress
+#
+# REV 1 (applied 2026-11-28, all pods came up with zero restarts):
+#   - strategy: Recreate on Postgres and Nextcloud (single-writer storage)
+#   - resources, probes, seccomp, no API token, no service-link env vars
+#   - standard labels added NEXT TO the existing app: selector labels (selectors are immutable)
+# REV 2 (applied 2026-11-28):
+#   - postgres and redis pinned by digest, taken from the running pods' imageID
+#   - Postgres and Redis restarted once on apply; occ status clean afterwards (34.0.3)
+# REV 3 (this file; NOT yet applied):
+#   - nextcloud-data-usb-pv recreated with type: Directory, so the data volume itself fails
+#     closed when the USB drive is missing (the three external mounts below already did)
+# REV 4 PLAN (needs a maintenance window and a test):
+#   - turn the external hostPath mounts into PV/PVC pairs (keep type: Directory on each PV),
+#     then namespace -> baseline
+#   - Redis password via Secret (NetworkPolicy is not a substitute until enforcement is confirmed)
+#   - Postgres non-root; trim fix-permissions
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nextcloud
+  labels:
+    app.kubernetes.io/part-of: nextcloud
+    # privileged only because the Nextcloud pod mounts hostPath directories (media, immich, books).
+    # Goes away in rev 2 when those become PV/PVC.
+    pod-security.kubernetes.io/enforce: privileged
+---
+# ---------------------------------------------------------------- Volumes
+# PV spec is immutable once created, so the live PV below is kept exactly as it is. To add
+# `type: Directory` (fail closed if the path is missing) it has to be recreated in a window.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: nextcloud-postgres-pv
+  labels:
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath:
+    path: /var/lib/nextcloud/postgres
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nextcloud-postgres-pvc
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: ""
+  volumeName: nextcloud-postgres-pv
+---
+# Live data volume (USB drive). Mounted at /var/www/html, so it holds the app and the data.
+# type: Directory fails the pod at start if the path is missing (USB drive not mounted).
+# Everything else is as exported from the cluster.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: nextcloud-data-usb-pv
+  labels:
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  capacity:
+    storage: 900Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath:
+    path: /var/mnt/usb-storage/nextcloud
+    type: Directory
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nextcloud-data-usb-pvc
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 900Gi
+  storageClassName: ""
+  volumeName: nextcloud-data-usb-pv
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nextcloud-apache-hsts
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: nextcloud
+    app.kubernetes.io/part-of: nextcloud
+data:
+  hsts.conf: |
+    <IfModule mod_headers.c>
+      Header always set Strict-Transport-Security "max-age=15552000; includeSubDomains"
+    </IfModule>
+---
+# ---------------------------------------------------------------- Postgres
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  replicas: 1
+  # Two Postgres pods must never share one data directory, even briefly.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/component: database
+        app.kubernetes.io/part-of: nextcloud
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: postgres
+          # Pinned by digest (tag kept for readability). Keep the major at 15: the backup job's
+          # pg_dump must match. Record the exact version with:
+          #   kubectl exec -n nextcloud deploy/postgres -- postgres --version
+          image: postgres:15-alpine@sha256:cd17e2ac98240fce1541ad2a803b34009b4eea5aec8a832363cdc7eca62e722e
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_DB
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_PASSWORD
+          ports:
+            - name: postgres
+              containerPort: 5432
+          # Capabilities are not dropped: the image starts as root and hands over to the
+          # postgres user, which needs them. Running it non-root is a rev 2 test.
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
+          # Starting values: check against `kubectl top pod -n nextcloud` after a week.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 768Mi
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: postgres-data
+          persistentVolumeClaim:
+            claimName: nextcloud-postgres-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+# ---------------------------------------------------------------- Redis
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/component: cache
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/component: cache
+        app.kubernetes.io/part-of: nextcloud
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: redis
+          # Pinned by digest (tag kept for readability).
+          image: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
+          ports:
+            - name: redis
+              containerPort: 6379
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsUser: 999
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: redis
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: redis
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/component: cache
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+---
+# ---------------------------------------------------------------- Nextcloud
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nextcloud
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: nextcloud
+    app.kubernetes.io/component: app
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  replicas: 1
+  # One writer on the volume: the old pod stops before the new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: nextcloud
+  template:
+    metadata:
+      labels:
+        app: nextcloud
+        app.kubernetes.io/name: nextcloud
+        app.kubernetes.io/component: app
+        app.kubernetes.io/part-of: nextcloud
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets:
+        - name: ghcr-secret
+      initContainers:
+        # Fails the pod early if the data volume is not the Nextcloud install.
+        - name: check-volume
+          image: ghcr.io/alistairc314/nextcloud-ffmpeg@sha256:397a52981f8c4c6e6c6cf3c938ee98631add4cb09ea0c46ed404d64841d0e5e8
+          command: ["/bin/sh", "-c", "test -f /var/www/html/version.php"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: nextcloud-data
+              mountPath: /var/www/html
+        # Runs as root on purpose (chown). Capabilities are kept for that reason.
+        - name: fix-permissions
+          image: ghcr.io/alistairc314/nextcloud-ffmpeg@sha256:397a52981f8c4c6e6c6cf3c938ee98631add4cb09ea0c46ed404d64841d0e5e8
+          command: ["/bin/sh", "-c"]
+          args: ["chown -R 33:33 /var/www/html"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: nextcloud-data
+              mountPath: /var/www/html
+      containers:
+        - name: nextcloud
+          image: ghcr.io/alistairc314/nextcloud-ffmpeg@sha256:397a52981f8c4c6e6c6cf3c938ee98631add4cb09ea0c46ed404d64841d0e5e8
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsUser: 33
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: POSTGRES_HOST
+              value: "postgres.nextcloud.svc.cluster.local"
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_DB
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_PASSWORD
+            # First-install only: changing these does not alter an existing install.
+            - name: NEXTCLOUD_ADMIN_USER
+              value: "admin"
+            - name: NEXTCLOUD_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nextcloud-admin-secret
+                  key: password
+            - name: NEXTCLOUD_TRUSTED_DOMAINS
+              value: "nextcloud"
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 120
+            periodSeconds: 30
+            failureThreshold: 6
+          # Starting values: check against `kubectl top pod -n nextcloud` after a week.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+            - name: nextcloud-data
+              mountPath: /var/www/html
+            - name: apache-hsts
+              mountPath: /etc/apache2/conf-enabled/hsts.conf
+              subPath: hsts.conf
+            - name: media-external
+              mountPath: /external/media
+            - name: immich-external
+              mountPath: /external/immich
+              readOnly: true
+            - name: books-external
+              mountPath: /external/books
+        - name: nextcloud-cron
+          image: ghcr.io/alistairc314/nextcloud-ffmpeg@sha256:397a52981f8c4c6e6c6cf3c938ee98631add4cb09ea0c46ed404d64841d0e5e8
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsUser: 33
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          command: ["/bin/sh", "-c"]
+          args:
+            - while true; do php -f /var/www/html/cron.php; sleep 300; done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: nextcloud-data
+              mountPath: /var/www/html
+            - name: media-external
+              mountPath: /external/media
+            - name: immich-external
+              mountPath: /external/immich
+              readOnly: true
+            - name: books-external
+              mountPath: /external/books
+      volumes:
+        - name: nextcloud-data
+          persistentVolumeClaim:
+            claimName: nextcloud-data-usb-pvc
+        - name: apache-hsts
+          configMap:
+            name: nextcloud-apache-hsts
+        # hostPath until rev 2. All three use type: Directory, so the pod fails closed if the
+        # USB drive is not mounted.
+        - name: media-external
+          hostPath:
+            path: /var/mnt/usb-storage/media
+            type: Directory
+        - name: immich-external
+          hostPath:
+            path: /var/mnt/usb-storage/immich
+            type: Directory
+        - name: books-external
+          hostPath:
+            path: /var/mnt/usb-storage/external-library
+            type: Directory
+---
+# ---------------------------------------------------------------- Services and Ingress
+apiVersion: v1
+kind: Service
+metadata:
+  name: nextcloud
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: nextcloud
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  type: ClusterIP
+  selector:
+    app: nextcloud
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nextcloud
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: nextcloud
+    app.kubernetes.io/part-of: nextcloud
+spec:
+  ingressClassName: tailscale
+  tls:
+    - hosts:
+        - nextcloud
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: nextcloud
+                port:
+                  number: 80
+---
+# LAN endpoint over plain HTTP. Remote access goes through the Tailscale Ingress above.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nextcloud-lan
+  namespace: nextcloud
+  labels:
+    app.kubernetes.io/name: nextcloud
+    app.kubernetes.io/part-of: nextcloud
+  annotations:
+    metallb.io/loadBalancerIPs: 192.168.1.204
+spec:
+  type: LoadBalancer
+  selector:
+    app: nextcloud
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80

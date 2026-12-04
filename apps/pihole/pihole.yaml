@@ -1,0 +1,153 @@
+# file:     pihole.yaml
+# app:      Pi-hole (namespace: pihole, hostNetwork, LoadBalancer 192.168.1.200)
+# purpose:  DNS filtering: namespace, Deployment, DNS and web Services in one file
+# rev:      1
+# updated:  2026-11-28
+# secrets:  pihole-admin (key: password; not in repo)
+# apply:    kubectl diff -f pihole.yaml   then   kubectl apply -f pihole.yaml
+# order:    Namespace, Deployment, Services
+#
+# This is the DNS server, so rev 1 is deliberately small. Clients are handed Pi-hole (.200) and
+# then OPNsense as DNS, so a restart costs filtering for a minute, not name resolution.
+#
+# REV 1 SCOPE:
+#   - standard labels next to the existing app: selector label (selectors are immutable)
+#   - no API token, no service-link env vars
+#   - readiness probe on port 53, resources
+#   - namespace label made explicit (see Namespace below)
+#   - the old ADDED/CHANGED comments removed: git history is the changelog
+# REV 2 PLAN (test with a fallback DNS in place):
+#   - seccomp RuntimeDefault, then test allowPrivilegeEscalation: false and a reduced
+#     capability set; the image starts as root and binds ports 53 and 80 itself
+#   - /etc/pihole from hostPath to a PV/PVC pair (type: Directory)
+#   - consider moving the admin UI off plain HTTP
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pihole
+  labels:
+    app.kubernetes.io/part-of: homelab
+    # hostNetwork is refused by the baseline and restricted levels, so this namespace has to be
+    # privileged. Check the live labels first: kubectl get ns pihole --show-labels
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pihole
+  namespace: pihole
+  labels:
+    app.kubernetes.io/name: pihole
+    app.kubernetes.io/part-of: homelab
+spec:
+  replicas: 1
+  # Recreate: two Pi-holes cannot both bind port 53 on the node.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pihole
+  template:
+    metadata:
+      labels:
+        app: pihole
+        app.kubernetes.io/name: pihole
+        app.kubernetes.io/part-of: homelab
+    spec:
+      # Pi-hole sees real client IPs this way.
+      hostNetwork: true
+      # Required whenever hostNetwork is true.
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: pihole
+          image: pihole/pihole:2026.11.0
+          env:
+            - name: TZ
+              value: "Europe/London"
+            - name: FTLCONF_webserver_api_password
+              valueFrom:
+                secretKeyRef:
+                  name: pihole-admin
+                  key: password
+            # Listen on all interfaces (needed with hostNetwork).
+            - name: DNSMASQ_LISTENING
+              value: "all"
+          ports:
+            - name: web
+              containerPort: 80
+            - name: dns-tcp
+              containerPort: 53
+              protocol: TCP
+            - name: dns-udp
+              containerPort: 53
+              protocol: UDP
+          # Readiness only. A liveness probe on a DNS server risks restart loops during gravity updates.
+          readinessProbe:
+            tcpSocket:
+              port: dns-tcp
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          # Starting values: check against `kubectl top pod -n pihole` after a week.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: pihole-etc
+              mountPath: /etc/pihole
+      volumes:
+        - name: pihole-etc
+          hostPath:
+            path: /var/lib/pihole
+            type: DirectoryOrCreate
+---
+# DNS and web share one IP: both Services carry the same allow-shared-ip key.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pihole-dns
+  namespace: pihole
+  labels:
+    app.kubernetes.io/name: pihole
+    app.kubernetes.io/part-of: homelab
+  annotations:
+    metallb.io/loadBalancerIPs: 192.168.1.200
+    metallb.io/allow-shared-ip: pihole
+spec:
+  type: LoadBalancer
+  selector:
+    app: pihole
+  ports:
+    - name: dns-tcp
+      port: 53
+      targetPort: 53
+      protocol: TCP
+    - name: dns-udp
+      port: 53
+      targetPort: 53
+      protocol: UDP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pihole-web
+  namespace: pihole
+  labels:
+    app.kubernetes.io/name: pihole
+    app.kubernetes.io/part-of: homelab
+  annotations:
+    metallb.io/loadBalancerIPs: 192.168.1.200
+    metallb.io/allow-shared-ip: pihole
+spec:
+  type: LoadBalancer
+  selector:
+    app: pihole
+  ports:
+    - name: web
+      port: 80
+      targetPort: 80

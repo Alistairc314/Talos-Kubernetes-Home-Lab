@@ -1,0 +1,9 @@
+title = "homelab gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Template placeholders"
+regexes = ['''CHANGEME''']
+paths = ['''secret-templates/.*\.example''']

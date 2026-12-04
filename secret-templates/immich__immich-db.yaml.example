@@ -1,0 +1,11 @@
+# Template only: copy, replace CHANGEME, apply with kubectl, never commit the filled-in copy
+apiVersion: v1
+kind: Secret
+metadata:
+  name: immich-db
+  namespace: immich
+type: Opaque
+stringData:
+  DB_DATABASE_NAME: CHANGEME
+  DB_PASSWORD: CHANGEME
+  DB_USERNAME: CHANGEME

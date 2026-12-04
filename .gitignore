@@ -1,5 +1,29 @@
+# Secrets and credentials
+*.pem
+*.key
+*.crt
+*.p12
+*.age
+*.tgz
+*.tar.*
+*.zip
+*.kubeconfig
+kubeconfig*
+talosconfig
+secrets.yaml
 controlplane.yaml
 worker.yaml
-talosconfig
-kubeconfig
-*.txt
+*-secret.yaml
+*.secret.yaml
+.env
+.env.*
+config*.xml
+
+# Filled-in secret copies (templates use .example)
+secret-templates/*
+!secret-templates/*.example
+
+# Local scratch
+*.bak
+*.swp
+.DS_Store

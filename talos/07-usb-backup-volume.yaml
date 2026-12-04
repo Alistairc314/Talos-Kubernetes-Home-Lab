@@ -1,0 +1,9 @@
+apiVersion: v1alpha1
+kind: UserVolumeConfig
+name: usb-backup
+provisioning:
+  diskSelector:
+    match: 'disk.transport == "usb" && disk.model.contains("HN-M101ABB")'
+  minSize: 100GB
+filesystem:
+  type: ext4

@@ -1,0 +1,18 @@
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+  - repo: https://github.com/adrienverge/yamllint
+    rev: v1.37.1
+    hooks:
+      - id: yamllint
+        args: [-c, .yamllint.yaml]
+  - repo: local
+    hooks:
+      - id: private-blocklist
+        name: private term blocklist
+        language: system
+        pass_filenames: false
+        always_run: true
+        entry: scripts/check-blocklist.sh

@@ -1,0 +1,126 @@
+# ==============================================================================
+# file:    jellyfin.yaml
+# app:     jellyfin
+# purpose: Jellyfin media server (Namespace, Deployment, LoadBalancer Service)
+# rev:     2
+# updated: 2026-11-29
+# secrets: none
+# apply:   kubectl diff -f jellyfin.yaml
+#          kubectl apply -f jellyfin.yaml
+#          kubectl get pods -n jellyfin
+# order:   single file; Namespace first, then Deployment, then Service
+#
+# REV PLAN
+#   rev 1 (this file): standard name, header and labels; media mount read-only;
+#                      config volume type Directory (fails closed); imagePullPolicy
+#                      IfNotPresent so a restart cannot pull a new version.
+#   rev 2: pin the image by digest (command below); config and cache hostPaths
+#          to PV/PVC with reclaim Retain and type Directory.
+#   rev 3: securityContext (non-root, drop capabilities, seccomp RuntimeDefault),
+#          then namespace enforce baseline. Needs a window and a test
+# ==============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jellyfin
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    app.kubernetes.io/name: jellyfin
+    app.kubernetes.io/part-of: homelab
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jellyfin
+  namespace: jellyfin
+  labels:
+    app: jellyfin
+    app.kubernetes.io/name: jellyfin
+    app.kubernetes.io/instance: jellyfin
+    app.kubernetes.io/part-of: homelab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jellyfin
+  template:
+    metadata:
+      labels:
+        app: jellyfin
+        app.kubernetes.io/name: jellyfin
+        app.kubernetes.io/instance: jellyfin
+        app.kubernetes.io/part-of: homelab
+    spec:
+      containers:
+        - name: jellyfin
+          image: jellyfin/jellyfin:12.4.0@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8096
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: 2
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8096
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8096
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: cache
+              mountPath: /cache
+            - name: media
+              mountPath: /media
+              readOnly: true
+      volumes:
+        # Library database and settings, on the node SSD. Must already exist.
+        - name: config
+          hostPath:
+            path: /var/lib/jellyfin/config
+            type: Directory
+        # Disposable (transcodes, image cache); safe to recreate.
+        - name: cache
+          hostPath:
+            path: /var/lib/jellyfin/cache
+            type: DirectoryOrCreate
+        # USB data drive. Directory (not DirectoryOrCreate) so a missing drive
+        # stops the pod instead of starting with an empty library.
+        - name: media
+          hostPath:
+            path: /var/mnt/usb-storage/media
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jellyfin
+  namespace: jellyfin
+  labels:
+    app: jellyfin
+    app.kubernetes.io/name: jellyfin
+    app.kubernetes.io/instance: jellyfin
+    app.kubernetes.io/part-of: homelab
+  annotations:
+    metallb.universe.tf/loadBalancerIPs: 192.168.1.203
+spec:
+  type: LoadBalancer
+  selector:
+    app: jellyfin
+  ports:
+    - name: http
+      port: 8096
+      targetPort: 8096

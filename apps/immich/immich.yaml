@@ -1,0 +1,415 @@
+# file:     immich.yaml
+# app:      Immich (namespace: immich, LoadBalancer 192.168.1.205:2283)
+# purpose:  Namespace, Postgres, Valkey, machine learning and server with Services in one file
+# rev:      1
+# updated:  2026-11-28
+# secrets:  immich-db (not in repo; keys DB_USERNAME, DB_PASSWORD, DB_DATABASE_NAME)
+# apply:    kubectl diff -f immich.yaml   then   kubectl apply -f immich.yaml
+# order:    Namespace, Postgres, Valkey, machine learning, server
+#
+# REV 1 SCOPE (safe to apply, short restart of each pod; every object keeps its live name,
+# selector and volume):
+#   - standard labels added NEXT TO the existing app: selector labels (selectors are immutable)
+#   - no API token, no service-link env vars, seccomp, allowPrivilegeEscalation: false
+#   - Valkey runs non-root with all capabilities dropped; liveness probes added
+#   - metallb.io/ annotation prefix
+# REV 2 PLAN (needs a maintenance window and a test):
+#   - library hostPath becomes a PV/PVC pair with type: Directory, then namespace -> baseline
+#     (baseline forbids hostPath volumes but allows PVCs)
+#   - pin valkey by digest; test non-root and dropped capabilities on the server and ML pods
+#   - set the immich-postgres PV reclaim policy to Retain (see note at the Postgres volume)
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: immich
+  labels:
+    app.kubernetes.io/part-of: immich
+    # privileged only because the server mounts the USB library with hostPath.
+    # Goes away in rev 2 when that becomes a PV/PVC.
+    pod-security.kubernetes.io/enforce: privileged
+---
+# ---------------------------------------------------------------- Postgres
+# The PV behind this claim (local-path) has reclaim policy Delete: deleting this PVC deletes the
+# database. Fix on the live PV, it is not part of this file:
+#   kubectl patch pv pvc-881719ed-9474-4151-8b52-852b4235c0be \
+#     -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: immich-postgres
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-postgres
+    app.kubernetes.io/part-of: immich
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: immich-postgres
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: immich
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: immich-postgres
+  template:
+    metadata:
+      labels:
+        app: immich-postgres
+        app.kubernetes.io/name: immich-postgres
+        app.kubernetes.io/component: database
+        app.kubernetes.io/part-of: immich
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: postgres
+          image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: immich-db
+                  key: DB_USERNAME
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: immich-db
+                  key: DB_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: immich-db
+                  key: DB_DATABASE_NAME
+            - name: POSTGRES_INITDB_ARGS
+              value: "--data-checksums"
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          # Capabilities are not dropped: the image starts as root and hands over to the
+          # postgres user, which needs them.
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: immich-postgres
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: immich-postgres
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: immich
+spec:
+  selector:
+    app: immich-postgres
+  ports:
+    - port: 5432
+---
+# ---------------------------------------------------------------- Valkey (Redis-compatible)
+# No persistence needed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: immich-valkey
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-valkey
+    app.kubernetes.io/component: cache
+    app.kubernetes.io/part-of: immich
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: immich-valkey
+  template:
+    metadata:
+      labels:
+        app: immich-valkey
+        app.kubernetes.io/name: immich-valkey
+        app.kubernetes.io/component: cache
+        app.kubernetes.io/part-of: immich
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: valkey
+          # TODO pin by digest. The tag floats within valkey 8.
+          image: docker.io/valkey/valkey:8-bookworm@sha256:fea8b3e67b15729d4bb70589eb03367bab9ad1ee89c876f54327fc7c6e618571
+          args: ["--save", "", "--appendonly", "no"]
+          ports:
+            - name: valkey
+              containerPort: 6379
+          # uid 999 is the image's own valkey user. If the pod will not start, remove the
+          # runAsUser and runAsNonRoot lines first: it is a cache and Immich reconnects.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsUser: 999
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: valkey
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: valkey
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: immich-valkey
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-valkey
+    app.kubernetes.io/component: cache
+    app.kubernetes.io/part-of: immich
+spec:
+  selector:
+    app: immich-valkey
+  ports:
+    - port: 6379
+---
+# ---------------------------------------------------------------- Machine learning
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: immich-machine-learning
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-machine-learning
+    app.kubernetes.io/component: machine-learning
+    app.kubernetes.io/part-of: immich
+spec:
+  # Set to 0 if the node is under memory pressure: search and faces stop, everything else works.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: immich-machine-learning
+  template:
+    metadata:
+      labels:
+        app: immich-machine-learning
+        app.kubernetes.io/name: immich-machine-learning
+        app.kubernetes.io/component: machine-learning
+        app.kubernetes.io/part-of: immich
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: ml
+          image: ghcr.io/immich-app/immich-machine-learning:v3.3.6
+          ports:
+            - name: ml
+              containerPort: 3003
+          env:
+            - name: MACHINE_LEARNING_WORKERS
+              value: "1"
+            - name: MACHINE_LEARNING_MODEL_TTL
+              value: "120"
+            - name: MPLCONFIGDIR
+              value: /cache/mpl
+            - name: TRANSFORMERS_CACHE
+              value: /cache
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+          livenessProbe:
+            tcpSocket:
+              port: ml
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+      volumes:
+        - name: cache
+          hostPath:
+            path: /var/lib/immich-ml-cache   # SSD, model cache only
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: immich-machine-learning
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-machine-learning
+    app.kubernetes.io/component: machine-learning
+    app.kubernetes.io/part-of: immich
+spec:
+  selector:
+    app: immich-machine-learning
+  ports:
+    - port: 3003
+---
+# ---------------------------------------------------------------- Server
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: immich-server
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-server
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: immich
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: immich-server
+  template:
+    metadata:
+      labels:
+        app: immich-server
+        app.kubernetes.io/name: immich-server
+        app.kubernetes.io/component: server
+        app.kubernetes.io/part-of: immich
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: server
+          image: ghcr.io/immich-app/immich-server:v3.3.6
+          ports:
+            - name: http
+              containerPort: 2283
+          env:
+            - name: DB_HOSTNAME
+              value: immich-postgres
+            - name: DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: immich-db
+                  key: DB_USERNAME
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: immich-db
+                  key: DB_PASSWORD
+            - name: DB_DATABASE_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: immich-db
+                  key: DB_DATABASE_NAME
+            - name: REDIS_HOSTNAME
+              value: immich-valkey
+            - name: IMMICH_MACHINE_LEARNING_URL
+              value: "http://immich-machine-learning:3003"
+            - name: TZ
+              value: Europe/London
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: library
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /api/server/ping
+              port: 2283
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /api/server/ping
+              port: 2283
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+      volumes:
+        - name: library
+          hostPath:
+            path: /var/mnt/usb-storage/immich
+            type: Directory   # fails closed if the USB drive is not mounted
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: immich-server
+  namespace: immich
+  labels:
+    app.kubernetes.io/name: immich-server
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: immich
+  annotations:
+    metallb.io/loadBalancerIPs: 192.168.1.205
+spec:
+  type: LoadBalancer
+  selector:
+    app: immich-server
+  ports:
+    - name: http
+      port: 2283

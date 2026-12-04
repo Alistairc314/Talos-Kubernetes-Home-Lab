@@ -1,0 +1,9 @@
+apiVersion: v1alpha1
+kind: UserVolumeConfig
+name: usb-storage
+provisioning:
+  diskSelector:
+    match: disk.wwid == "naa.5000000000000001"
+  minSize: 10GiB
+filesystem:
+  type: ext4
