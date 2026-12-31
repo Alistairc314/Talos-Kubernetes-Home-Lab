@@ -15,7 +15,7 @@ A single-node Kubernetes cluster on bare-metal hardware, built on Talos Linux an
 | Storage    | 240 GB SSD plus USB-attached data disks    |
 | OS         | Talos Linux 1.13.3                         |
 | Kubernetes | 1.35.0                                     |
-| MetalLB    | 0.14.9 (L2 mode, pool 192.168.1.200-210)   |
+| MetalLB    | 0.14.9 (L2 mode, pool 192.168.1.200-220)   |
 | Gateway    | OPNsense firewall (192.168.1.1)            |
 
 ## Skills this lab evidences
