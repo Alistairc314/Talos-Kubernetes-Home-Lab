@@ -11,7 +11,7 @@ A single-node Kubernetes cluster on bare-metal hardware, built on Talos Linux an
 |------------|--------------------------------------------|
 | Host       | Lenovo ThinkCentre M710q Tiny              |
 | CPU        | Intel Core i5-6400T (4 core, VT-x enabled) |
-| RAM        | 7.6 GiB DDR4                               |
+| RAM        | 16.0 GiB DDR4                               |
 | Storage    | 240 GB SSD plus USB-attached data disks    |
 | OS         | Talos Linux 1.13.3                         |
 | Kubernetes | 1.35.0                                     |
