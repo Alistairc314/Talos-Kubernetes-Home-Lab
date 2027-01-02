@@ -36,7 +36,7 @@ EE Smart Hub LAN port (switch and Wi-Fi only) 192.168.1.254
    `-- Talos node 192.168.1.10 (runs Pi-hole)
 ```
 
-![Dashboard, January 2027](DashboardLobbyOPNsense.png)
+![Dashboard, January 2027](screenshots/DashboardLobbyOPNsense.png)
 
 ## Design decisions
 
@@ -48,7 +48,7 @@ EE Smart Hub LAN port (switch and Wi-Fi only) 192.168.1.254
 
 **Two DNS resolvers, with a cost.** A second resolver keeps names resolving if the single-node cluster running Pi-hole is down. Clients do not always use resolvers in order, so some queries can skip filtering.
 
-![kea Reservations, January 2027](KeaReservations.png)
+![kea Reservations, January 2027](screenshots/KeaReservations.png)
 ## Troubleshooting
 
 **No internet on the admin PC after recabling**
