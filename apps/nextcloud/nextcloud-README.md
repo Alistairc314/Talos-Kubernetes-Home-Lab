@@ -73,3 +73,5 @@ Moved about 84 GB from the original volume to a USB drive with `rsync`, keeping 
 - Keep a second backup copy away from the server
 - Set a Redis password through a Secret
 - Convert the external folder mounts to PersistentVolumes
+
+![Nextcloud and backup workloads](screenshots/pods.png)
