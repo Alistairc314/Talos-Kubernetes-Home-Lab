@@ -30,6 +30,7 @@ LAN / Tailscale
       |
   Nightly CronJob ----> Backup drive (snapshots and dumps)
 ```
+![Nextcloud and backup workloads](screenshots/pods.png)
 
 ## Files
 
@@ -45,6 +46,8 @@ LAN / Tailscale
 **Recovery after a failing drive (November 2026).** The data drive began to fail. I fitted a 2 TB replacement, provisioned it as a Talos volume and restored from the 21 November snapshot. Nextcloud came back working with its files intact.
 
 The restore was not flawless. The backup drive had read errors of its own: one item in the Nextcloud trash could not be read, nor could two files in a separate shared media folder. I then replaced the backup drive, seeded the new one and checked the snapshot and database dumps.
+
+![Restore test, January 2027](screenshots/restore-test.png)
 
 ## Storage migration
 
@@ -74,4 +77,4 @@ Moved about 84 GB from the original volume to a USB drive with `rsync`, keeping 
 - Set a Redis password through a Secret
 - Convert the external folder mounts to PersistentVolumes
 
-![Nextcloud and backup workloads](screenshots/pods.png)
+
