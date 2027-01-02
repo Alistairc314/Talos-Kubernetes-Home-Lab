@@ -3,6 +3,7 @@
 > Last updated: January 2027
 
 Self-hosted file storage and sync on a single-node Talos Linux cluster. This write-up covers the storage migration, nightly backups, a recovery onto a replacement drive and the faults fixed along the way.
+![Nextcloud and backup workloads](screenshots/OverviewNextcloud.png)
 
 ## Environment
 
